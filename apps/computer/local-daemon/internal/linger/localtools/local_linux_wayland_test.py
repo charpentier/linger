@@ -24,6 +24,10 @@ def _load_local_linux():
     spec = importlib.util.spec_from_file_location("local_linux_wayland_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # The unit tests fake kdotool/ydotool in PATH; the EIS channel is a live
+    # D-Bus socket that fakes cannot intercept, so tests pin the ydotool
+    # fallback here and exercise the EIS branch through injected doubles.
+    module._eis_failed_at = float("inf")
     return module
 
 
@@ -453,6 +457,98 @@ class WaylandDriverTests(unittest.TestCase):
         calls = [call for call in self._calls() if call[0] == "ydotool" and call[1] == "click"]
         self.assertEqual(calls, [["ydotool", "click", "0x40"], ["ydotool", "click", "0x80"]])
         self.assertEqual(json.load(open(self.env["FAKE_MOUSE_FILE"], encoding="utf-8")), [300, 200])
+
+    def _eis_double(self):
+        """Make _eis_run succeed against a recording fake client and return
+        the list of (call, *args) tuples the driver issued."""
+        record = []
+
+        class FakeClient:
+            def key_pairs(self, pairs):
+                record.append(("keys", tuple(pairs)))
+
+            def motion_abs(self, x, y):
+                record.append(("motion", x, y))
+
+            def press_button(self, code, state):
+                record.append(("button", code, state))
+
+            def wheel(self, notches):
+                record.append(("wheel", notches))
+
+        client = FakeClient()
+        return record, mock.patch.object(self.mod, "_eis_run", lambda action: (action(client) or True))
+
+    def test_eis_keys_are_preferred_over_ydotool(self):
+        self._install_fakes()
+        guard, fixture = self._patched()
+        record, eis = self._eis_double()
+        with guard, self._call_env(fixture), eis, \
+             mock.patch.object(self.mod, "screen_locked", return_value=False), \
+             mock.patch.object(self.mod, "_window_role", return_value=""), \
+             mock.patch.object(self.mod, "pyatspi", mock.MagicMock()):
+            self.mod.native_action("key", ["ctrl+a"])
+        self.assertEqual(record, [("keys", ("29:1", "16:1", "16:0", "29:0"))])
+        self.assertEqual([call for call in self._calls() if call[0] == "ydotool"], [])
+
+    def test_eis_click_warps_absolutely_then_presses_left(self):
+        self._install_fakes()
+        guard, fixture = self._patched()
+        record, eis = self._eis_double()
+        with guard, self._call_env(fixture), eis, \
+             mock.patch.object(self.mod, "screen_locked", return_value=False), \
+             mock.patch.object(self.mod, "_wayland_pointer", return_value=(400, 300)):
+            self.mod.native_action("click", [400, 300])
+        self.assertEqual(record, [("motion", 400, 300), ("button", 272, 1), ("button", 272, 0)])
+        self.assertEqual([call for call in self._calls() if call[0] == "ydotool"], [])
+
+    def test_eis_drag_presses_holds_and_releases_left_button(self):
+        self._install_fakes()
+        guard, fixture = self._patched()
+        record, eis = self._eis_double()
+        pointer = {"pos": [100, 100]}
+
+        def follow_pointer():
+            return tuple(pointer["pos"])
+
+        def run(action):
+            class Follow:
+                def key_pairs(self, pairs):
+                    pass
+
+                def motion_abs(self, x, y):
+                    pointer["pos"] = [x, y]
+                    record.append(("motion", x, y))
+
+                def press_button(self, code, state):
+                    record.append(("button", code, state))
+
+                def wheel(self, notches):
+                    record.append(("wheel", notches))
+
+            action(Follow())
+            return True
+
+        with guard, self._call_env(fixture), mock.patch.object(self.mod, "_eis_run", run), \
+             mock.patch.object(self.mod, "screen_locked", return_value=False), \
+             mock.patch.object(self.mod, "_wayland_pointer", follow_pointer):
+            self.mod.native_action("drag", [100, 100, 300, 200])
+        buttons = [entry for entry in record if entry[0] == "button"]
+        self.assertEqual(buttons, [("button", 272, 1), ("button", 272, 0)])
+        self.assertEqual(record[-2], ("motion", 300, 200))
+        self.assertEqual([call for call in self._calls() if call[0] == "ydotool" and call[1] == "click"], [])
+
+    def test_eis_scroll_uses_signed_wheel_notches(self):
+        self._install_fakes()
+        guard, fixture = self._patched()
+        record, eis = self._eis_double()
+        with guard, self._call_env(fixture), eis, \
+             mock.patch.object(self.mod, "screen_locked", return_value=False), \
+             mock.patch.object(self.mod, "active_window", return_value=""):
+            self.mod.native_action("scroll", ["down", 3])
+            self.mod.native_action("scroll", ["up", 2])
+        self.assertEqual([entry for entry in record if entry[0] == "wheel"], [("wheel", 3), ("wheel", -2)])
+        self.assertEqual([call for call in self._calls() if call[0] == "ydotool"], [])
 
     def test_chord_pairs_cover_azerty_digits_and_release(self):
         self.mod._keyboard_layout = "azerty"

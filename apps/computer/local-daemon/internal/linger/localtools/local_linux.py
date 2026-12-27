@@ -9,6 +9,7 @@ group. User apps are launched through the user's systemd manager and survive a
 tool session ending.
 """
 import base64
+import array
 import ctypes
 import hashlib
 import json
@@ -18,6 +19,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -190,6 +192,333 @@ def _ydotool(args, timeout=8):
     )
 
 
+# Enqueue Input Signals (EIS): KWin 6 hands out a compositor-approved input
+# socket through org.kde.KWin.EIS.RemoteDesktop, so keyboard, pointer and
+# wheel injection work on Wayland without the setuid ydotool helper. The
+# wire protocol is small wayland-style framing (object id, length, opcode)
+# over a Unix socket; this client follows the call surface agent-kwin (MIT)
+# drives against the same KWin private interface.
+_EIS_SERVICE = "org.kde.KWin"
+_EIS_PATH = "/org/kde/KWin/EIS/RemoteDesktop"
+_EIS_INTERFACE = "org.kde.KWin.EIS.RemoteDesktop"
+_EIS_CAPS = 0b111111  # pointer, absolute pointer, keyboard, touch, scroll, button
+_EIS_BUTTON_BY_X = {0: 272, 1: 273, 2: 274}  # ydotool click ids to BTN_LEFT/RIGHT/MIDDLE
+
+
+def _eis_enc_str(text):
+    raw = text.encode() + b"\0"
+    return struct.pack("<I", len(raw)) + raw + b"\0" * ((-len(raw)) % 4)
+
+
+class _EisClient:
+    """Minimal EIS client: handshake, seat bind, device emulation, then
+    key/motion/button/wheel injection. Kept alive between actions; the
+    driver reconnects transparently when KWin drops the socket."""
+
+    def __init__(self, fd, cookie, bus):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, fd)
+        self.sock.settimeout(2.0)
+        self.cookie = int(cookie)
+        self.bus = bus
+        self.buf = b""
+        self.fds = []
+        self.obj_iface = {0: "ei_handshake"}
+        self.serial = 0
+        self.seat_caps = {}
+        self.devices = {}
+        self.kbd = self.kbd_dev = None
+        self.ptrabs = self.ptrabs_dev = None
+        self.button_obj = self.button_dev = None
+        self.scroll = self.scroll_dev = None
+        self.connection_id = None
+
+    @classmethod
+    def connect(cls, name):
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        msg = Gio.DBusMessage.new_method_call(_EIS_SERVICE, _EIS_PATH, _EIS_INTERFACE, "connectToEIS")
+        msg.set_body(GLib.Variant("(i)", (_EIS_CAPS,)))
+        reply = bus.send_message_with_reply_sync(msg, Gio.DBusCallFlags.NONE, 5000, None)[0]
+        fd_index, cookie = reply.get_body().unpack()
+        fd = reply.get_unix_fd_list().get(fd_index)
+        if fd < 0:
+            raise RuntimeError("KWin returned no EIS socket")
+        client = cls(os.dup(fd), cookie, bus)
+        client.handshake(name)
+        end = time.monotonic() + 3.0
+        while not client.ready() and time.monotonic() < end:
+            client.recv()
+            for event in client.events():
+                client.handle(*event)
+        if not client.ready():
+            client.close()
+            raise RuntimeError("EIS device negotiation did not complete")
+        return client
+
+    def send(self, obj, opcode, args=b""):
+        self.sock.sendall(struct.pack("<QII", obj, 16 + len(args), opcode) + args)
+
+    def recv(self):
+        try:
+            data, anc, _flags, _addr = self.sock.recvmsg(65536, socket.CMSG_SPACE(16 * 8))
+        except socket.timeout:
+            return False
+        if not data:
+            raise EOFError("KWin closed the EIS socket")
+        self.buf += data
+        if anc:
+            for _level, typ, payload in anc:
+                if typ == socket.SCM_RIGHTS:
+                    fds = array.array("i")
+                    fds.frombytes(payload[: len(payload) - (len(payload) % 4)])
+                    self.fds.extend(fds.tolist())
+        return True
+
+    def events(self):
+        while len(self.buf) >= 16:
+            obj, length, opcode = struct.unpack_from("<QII", self.buf, 0)
+            if len(self.buf) < length:
+                return
+            args = self.buf[16:length]
+            self.buf = self.buf[length:]
+            while self.fds:
+                try:
+                    os.close(self.fds.pop(0))  # keymap fds: the layout tables already match XKB
+                except OSError:
+                    pass
+            yield obj, opcode, args
+
+    def handshake(self, name):
+        self.send(0, 0, struct.pack("<I", 1))       # handshake_version
+        self.send(0, 2, struct.pack("<I", 2))       # context_type sender
+        self.send(0, 3, _eis_enc_str(name))         # name
+        for iface, ver in [
+            ("ei_connection", 1), ("ei_callback", 1), ("ei_pingpong", 1),
+            ("ei_seat", 2), ("ei_device", 3),
+            ("ei_pointer", 1), ("ei_pointer_absolute", 1), ("ei_keyboard", 1),
+            ("ei_touchscreen", 2), ("ei_scroll", 1), ("ei_button", 1),
+        ]:
+            self.send(0, 4, _eis_enc_str(iface) + struct.pack("<I", ver))
+        self.send(0, 1)                            # finish
+
+    @staticmethod
+    def _string(args, offset=0):
+        length = struct.unpack_from("<i", args, offset)[0]
+        return args[offset + 4:offset + 4 + max(length - 1, 0)].decode(errors="replace")
+
+    def handle(self, obj, opcode, args):
+        iface = self.obj_iface.get(obj)
+        if iface == "ei_handshake" and opcode == 2:  # connection(serial, new_id, ver)
+            serial, cid, _ver = struct.unpack_from("<IQI", args, 0)
+            self.serial = serial
+            self.obj_iface[cid] = "ei_connection"
+            self.connection_id = cid
+        elif iface == "ei_connection":
+            if opcode == 1:                          # seat(new_id, ver)
+                sid, _ver = struct.unpack_from("<QI", args, 0)
+                self.obj_iface[sid] = "ei_seat"
+            elif opcode == 3:                        # ping(new_id, ver): answer on its pingpong object
+                pid, _ver = struct.unpack_from("<QI", args, 0)
+                self.obj_iface[pid] = "ei_pingpong"
+                self.send(pid, 0, struct.pack("<Q", 0))
+        elif iface == "ei_seat":
+            if opcode == 2:                          # capability(mask, interface)
+                mask = struct.unpack_from("<Q", args, 0)[0]
+                self.seat_caps[self._string(args, 8)] = mask
+            elif opcode == 3:                        # done: bind every advertised capability
+                capmask = 0
+                for mask in self.seat_caps.values():
+                    capmask |= mask
+                self.send(obj, 1, struct.pack("<Q", capmask))
+            elif opcode == 4:                        # device(new_id, ver)
+                did, ver = struct.unpack_from("<QI", args, 0)
+                self.obj_iface[did] = "ei_device"
+                self.devices[did] = {"ver": ver, "ifaces": {}}
+        elif iface == "ei_device":
+            dev = self.devices.get(obj)
+            if dev is None:
+                return
+            if opcode == 5:                          # interface(new_id, name, ver)
+                nid = struct.unpack_from("<Q", args, 0)[0]
+                short = self._string(args, 8)
+                short = short[3:] if short.startswith("ei_") else short
+                self.obj_iface[nid] = "ei_" + short
+                dev["ifaces"][short] = nid
+                self.wire_role(short, nid, obj)
+            elif opcode == 6:                        # done
+                dev["done"] = True
+                if dev["ver"] >= 3:
+                    self.send(obj, 4)                # ready
+            elif opcode == 7:                        # resumed: ask to start emulating
+                (serial,) = struct.unpack_from("<I", args, 0)
+                self.serial = max(self.serial, serial)
+                self.send(obj, 1, struct.pack("<II", self.serial, 0))
+                dev["emulating"] = True
+            elif opcode in (0, 8):                   # destroyed / paused: stop trusting the device
+                dev["emulating"] = False
+                if opcode == 0:
+                    dev["destroyed"] = True
+
+    def wire_role(self, name, oid, devid):
+        if name == "keyboard":
+            self.kbd, self.kbd_dev = oid, devid
+        elif name == "pointer_absolute":
+            self.ptrabs, self.ptrabs_dev = oid, devid
+        elif name == "button" and self.button_obj is None:
+            self.button_obj, self.button_dev = oid, devid
+        if name in ("scroll", "pointer"):
+            self._pick_scroll()
+
+    def _pick_scroll(self):
+        # KWin only forwards wheel axes that ride on the relative pointer
+        # device, so prefer the scroll interface of the device that also
+        # carries ei_pointer; the absolute pointer device's scroll
+        # interface is accepted only as a fallback.
+        best = None
+        for devid, dev in self.devices.items():
+            iface = dev.get("ifaces", {})
+            scroll = iface.get("scroll")
+            if scroll is None:
+                continue
+            if best is None:
+                best = (scroll, devid)
+            if "pointer" in iface:
+                best = (scroll, devid)
+                break
+        if best is not None:
+            self.scroll, self.scroll_dev = best
+
+    def pump(self, dur=0.05):
+        self.sock.settimeout(dur)
+        try:
+            self.recv()
+        finally:
+            self.sock.settimeout(2.0)
+        for event in self.events():
+            self.handle(*event)
+
+    def ready(self):
+        for devid in (self.kbd_dev, self.ptrabs_dev, self.button_dev):
+            if devid is None or not self.devices.get(devid, {}).get("emulating"):
+                return False
+        return True
+
+    def frame(self, devid):
+        ts = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1_000_000)
+        self.send(devid, 3, struct.pack("<IQ", self.serial, ts))
+
+    def key(self, keycode, state):
+        self.send(self.kbd, 1, struct.pack("<II", keycode, state))
+        self.frame(self.kbd_dev)
+
+    def key_pairs(self, pairs):
+        for pair in pairs:
+            code, state = pair.split(":")
+            self.key(int(code), int(state))
+            time.sleep(0.008)
+        self.pump(0.05)
+
+    def motion_abs(self, x, y):
+        self.send(self.ptrabs, 1, struct.pack("<ff", float(x), float(y)))
+        self.frame(self.ptrabs_dev)
+        self.pump(0.02)
+
+    def press_button(self, code, state):
+        self.send(self.button_obj, 1, struct.pack("<II", code, state))
+        self.frame(self.button_dev)
+        self.pump(0.02)
+
+    def wheel(self, notches):
+        # KWin forwards continuous scroll pixels (one wheel detent is about
+        # 15 px, the sign matches the driver: positive scrolls down); the
+        # axis only commits once scroll_stop closes the gesture.
+        pixels = 15.0 * int(notches)
+        self.send(self.scroll, 1, struct.pack("<ff", 0.0, pixels))
+        self.frame(self.scroll_dev)
+        self.pump(0.02)
+        self.send(self.scroll, 3, struct.pack("<III", 1, 1, 0))
+        self.frame(self.scroll_dev)
+        self.pump(0.05)
+
+    def close(self):
+        try:
+            if self.connection_id is not None:
+                self.send(self.connection_id, 5, struct.pack("<Q", 0))  # disconnect(serial)
+            self.sock.close()
+        except Exception:
+            pass
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+            msg = Gio.DBusMessage.new_method_call(_EIS_SERVICE, _EIS_PATH, _EIS_INTERFACE, "disconnect")
+            msg.set_body(GLib.Variant("(u)", (self.cookie,)))
+            self.bus.send_message_with_reply_sync(msg, Gio.DBusCallFlags.NONE, 1500, None)
+        except Exception:
+            pass
+
+
+class _EisUnavailable(Exception):
+    pass
+
+
+_eis = None
+_eis_failed_at = -1e9
+
+
+def _eis_client():
+    global _eis, _eis_failed_at
+    if _eis is not None:
+        return _eis
+    if time.monotonic() - _eis_failed_at < 60:
+        raise _EisUnavailable()
+    try:
+        _eis = _EisClient.connect("linger-desktop-driver")
+    except Exception:
+        _eis_failed_at = time.monotonic()
+        raise _EisUnavailable()
+    return _eis
+
+
+def _eis_run(action):
+    """Run one EIS input action; True when injected, False when EIS cannot
+    serve this desktop so the caller falls back to the ydotool path."""
+    global _eis
+    for attempt in (0, 1):
+        try:
+            action(_eis_client())
+            return True
+        except _EisUnavailable:
+            return False
+        except (OSError, EOFError):
+            if _eis is not None:
+                try:
+                    _eis.close()
+                except Exception:
+                    pass
+                _eis = None
+    _eis_failed_at = time.monotonic()
+    return False
+
+
+def _eis_keys(pairs):
+    return _eis_run(lambda client: client.key_pairs(pairs))
+
+
+def _eis_move(x, y):
+    return _eis_run(lambda client: client.motion_abs(x, y))
+
+
+def _eis_press(code, state):
+    return _eis_run(lambda client: client.press_button(code, state))
+
+
+def _eis_wheel(notches):
+    return _eis_run(lambda client: client.wheel(notches))
+
+
 # KWin identifies windows by internalId UUID strings while the Go side
 # validates window_id as a positive integer. Public ids are therefore the
 # low 48 bits of a stable SHA-256 of the UUID: the same UUID always maps to
@@ -338,11 +667,20 @@ def _wayland_pointer():
 
 
 def _wayland_move_to(x, y, max_steps=10):
-    """ydotool pointer warps are relative to the current position (its
-    absolute mode is not usable), so an absolute move becomes a bounded
-    closed loop that rereads the pointer from KWin after each step."""
+    """Move the pointer to a virtual-desktop absolute position. EIS warps
+    absolutely in one message; when EIS is unavailable, ydotool pointer
+    warps are relative to the current position (its absolute mode is not
+    usable), so an absolute move becomes a bounded closed loop that
+    rereads the pointer from KWin after each step."""
     left, top, width, height = _wayland_screen_box()
     tx, ty = int(x) + left, int(y) + top
+    if _eis_move(tx, ty):
+        # KWin applies injected motion one frame later; reread once to
+        # confirm the warp landed before the caller clicks at the spot.
+        time.sleep(0.04)
+        cx, cy = _wayland_pointer()
+        if abs(cx - tx) <= 2 and abs(cy - ty) <= 2:
+            return cx, cy
     for _ in range(max_steps):
         cx, cy = _wayland_pointer()
         dx, dy = tx - cx, ty - cy
@@ -2128,7 +2466,8 @@ def release_input():
     if held_button:
         if is_wayland():
             try:
-                _ydotool(["click", "0x%02x" % (0x80 | _EVDEV_BUTTON_BY_X.get(str(held_button), 0x00))])
+                if not _eis_press(_EIS_BUTTON_BY_X.get(_EVDEV_BUTTON_BY_X.get(str(held_button), 0x00), 272), 0):
+                    _ydotool(["click", "0x%02x" % (0x80 | _EVDEV_BUTTON_BY_X.get(str(held_button), 0x00))])
             except Exception:
                 pass
         else:
@@ -2138,7 +2477,9 @@ def release_input():
         if is_wayland():
             for chord in held_keys:
                 try:
-                    _ydotool(["key", *_wayland_release_pairs(chord)])
+                    pairs = _wayland_release_pairs(chord)
+                    if not _eis_keys(pairs):
+                        _ydotool(["key", *pairs])
                 except Exception:
                     pass
         else:
@@ -2159,11 +2500,15 @@ def desktop_key(*keys, clear_modifiers=False):
     held_keys = list(keys)
     try:
         if is_wayland():
-            # ydotool has no keysym lookup and its own daemon releases
-            # nothing on its own, so every chord is an explicit press/release
+            # The Wayland backends have no keysym lookup and release nothing
+            # on their own, so every chord is an explicit press/release
             # sequence over evdev codes (held_keys covers crash cleanup).
+            # EIS is the compositor-approved channel; ydotool remains the
+            # fallback for KWin builds without the EIS interface.
             for chord in keys:
-                _ydotool(["key", *_wayland_chord_pairs(chord)])
+                pairs = _wayland_chord_pairs(chord)
+                if not _eis_keys(pairs):
+                    _ydotool(["key", *pairs])
             # Each chord already released every key it pressed, so a normal
             # completion leaves nothing for release_input() to clean up.
             held_keys = []
@@ -2181,8 +2526,9 @@ def desktop_click(x, y):
     try:
         if is_wayland():
             _wayland_move_to(x, y)
-            _ydotool(["click", "0x%02x" % _EVDEV_BUTTONS["left"]])
-            # A full ydotool click code already pressed and released.
+            if not _eis_press(_EIS_BUTTON_BY_X[0], 1) or not _eis_press(_EIS_BUTTON_BY_X[0], 0):
+                _ydotool(["click", "0x%02x" % _EVDEV_BUTTONS["left"]])
+            # A full click already pressed and released either way.
             held_button = None
         else:
             command(["xdotool", "mousemove", str(x), str(y), "click", "1"])
@@ -3707,9 +4053,11 @@ def native_action(name, args):
             try:
                 _wayland_move_to(coordinates[0], coordinates[1])
                 if name == "click":
-                    _ydotool(["click", "0x%02x" % button_code])
+                    if not _eis_press(_EIS_BUTTON_BY_X[button_code], 1) or not _eis_press(_EIS_BUTTON_BY_X[button_code], 0):
+                        _ydotool(["click", "0x%02x" % button_code])
                 elif name == "drag":
-                    _ydotool(["click", "0x%02x" % (0x40 | _EVDEV_BUTTONS["left"])])
+                    if not _eis_press(_EIS_BUTTON_BY_X[0], 1):
+                        _ydotool(["click", "0x%02x" % (0x40 | _EVDEV_BUTTONS["left"])])
                     time.sleep(0.15)
                     for n in range(1, 21):
                         _wayland_move_to(round(coordinates[0] + (coordinates[2] - coordinates[0]) * n / 20), round(coordinates[1] + (coordinates[3] - coordinates[1]) * n / 20), max_steps=2)
@@ -3773,9 +4121,11 @@ def native_action(name, args):
                         command(["xdotool", "mousemove", str(left + width // 2), str(top + height // 2)])
         begin_input()
         if is_wayland():
-            # ydotool wheel deltas are axis-displacement counts: positive is
-            # away from the user (scroll down), negative towards (scroll up).
-            _ydotool(["mousemove", "-w", "--", "0", str(-count if direction == "up" else count)])
+            # Wheel deltas: EIS discrete scroll or ydotool axis counts;
+            # positive is away from the user (scroll down), negative
+            # towards (scroll up).
+            if not _eis_wheel(-count if direction == "up" else count):
+                _ydotool(["mousemove", "-w", "--", "0", str(-count if direction == "up" else count)])
         else:
             command(["xdotool", "click", "--repeat", str(count), "4" if direction == "up" else "5"])
     else:
